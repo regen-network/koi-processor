@@ -869,7 +869,7 @@ async def get_document_provenance(
         logger.error("Error fetching provenance for %r: %s", rid, type(e).__name__)
         return {
             "rid": rid,
-            "error": str(e),
+            "error": "internal error",
             "found": False
         }
 
@@ -1017,9 +1017,10 @@ async def list_available_rids(
             await conn.close()
 
     except Exception as e:
-        logger.error(f"Error listing RIDs: {e}")
+        # Log the exception type only; do not return the raw message to callers.
+        logger.error("Error listing RIDs: %s", type(e).__name__)
         return {
-            "error": str(e),
+            "error": "internal error",
             "rids": [],
             "pagination": {"total": 0, "limit": limit, "offset": offset, "has_more": False}
         }
@@ -1118,11 +1119,13 @@ async def rid_lookup(
             await conn.close()
 
     except Exception as e:
-        logger.error(f"Error looking up RID {rid}: {e}")
+        # %r quotes the RID so a newline in the path can't forge log lines
+        # (log injection); log the exception type, not its raw message.
+        logger.error("Error looking up RID %r: %s", rid, type(e).__name__)
         return {
             "rid": rid,
             "found": False,
-            "error": str(e),
+            "error": "internal error",
             "documents": []
         }
 
@@ -1199,10 +1202,12 @@ async def get_cat_receipt_chain(rid: str):
         }
 
     except Exception as e:
-        logger.error(f"Error fetching CAT chain for {rid}: {e}")
+        # %r quotes the RID so a newline in the path can't forge log lines
+        # (log injection); log the exception type, not its raw message.
+        logger.error("Error fetching CAT chain for %r: %s", rid, type(e).__name__)
         return {
             "rid": rid,
-            "error": str(e),
+            "error": "internal error",
             "found": False
         }
 
