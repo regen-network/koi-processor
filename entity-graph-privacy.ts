@@ -8,9 +8,14 @@
  *
  * entity_registry, koi_relationships and koi_entity_chunk_links have no is_private
  * column. An entity's privacy is derived from the documents it is linked to, via
- * koi_entity_chunk_links.entity_uri = entity_registry.fuseki_uri -> koi_memories
- * (joined on koi_memories.rid = koi_entity_chunk_links.document_rid), the same join
- * and the same is_private signal the documents path uses.
+ * koi_entity_chunk_links.entity_uri -> koi_memories (joined on koi_memories.rid =
+ * koi_entity_chunk_links.document_rid), the same is_private signal the documents path
+ * uses. Because koi_entity_chunk_links has millions of rows, that derivation is
+ * precomputed into the entity_public_status materialized view (one row per linked
+ * entity_uri, has_public_link = TRUE iff >=1 linked document resolves to a public
+ * koi_memories row; migration 067), refreshed on an interval by koi-query-api.ts.
+ * These builders read that view, so the filter is an indexed lookup by entity_uri
+ * rather than a per-edge scan of koi_entity_chunk_links (6-10s -> ~20ms on hub entities).
  *
  * An entity is "private-only" when it has at least one document link and NONE of its
  * linked documents is public. Private-only entities are hidden from anonymous callers.
@@ -29,11 +34,12 @@
  * `entity_registry.fuseki_uri` / `es.fuseki_uri`, or a bound placeholder like `$1`.
  */
 export function entityIsPrivateOnlySql(uriExpr: string): string {
+  // Present in entity_public_status => the entity has >=1 document link; has_public_link
+  // = FALSE => none of those documents is public => private-only. An entity absent from
+  // the view has no document links and so is not private-only (visible).
   return (
-    `(EXISTS (SELECT 1 FROM koi_entity_chunk_links l WHERE l.entity_uri = ${uriExpr})` +
-    ` AND NOT EXISTS (SELECT 1 FROM koi_entity_chunk_links l` +
-    ` JOIN koi_memories m ON m.rid = l.document_rid` +
-    ` WHERE l.entity_uri = ${uriExpr} AND (m.is_private = FALSE OR m.is_private IS NULL)))`
+    `EXISTS (SELECT 1 FROM entity_public_status s` +
+    ` WHERE s.entity_uri = ${uriExpr} AND s.has_public_link = FALSE)`
   );
 }
 

@@ -5941,12 +5941,34 @@ app.get('/api/koi/debug-entity', async (req, res) => {
 
 console.log('[Init] Debug endpoints registered');
 
+// entity_public_status powers the anonymous entity-graph privacy filter
+// (entity-graph-privacy.ts). Keep it fresh here so the filter stays an indexed lookup.
+// REFRESH ... CONCURRENTLY does not block reads; failures are logged, never fatal (the
+// filter fails closed if the view is missing). Interval via ENTITY_STATUS_REFRESH_MS
+// (default 10 min); the matview is populated at creation (migration 067), so the first
+// CONCURRENTLY refresh here is valid.
+const ENTITY_STATUS_REFRESH_MS = parseInt(process.env.ENTITY_STATUS_REFRESH_MS || '600000', 10);
+let entityStatusRefreshing = false;
+async function refreshEntityPublicStatus(): Promise<void> {
+  if (entityStatusRefreshing) return;
+  entityStatusRefreshing = true;
+  try {
+    await pool.query('REFRESH MATERIALIZED VIEW CONCURRENTLY entity_public_status');
+  } catch (error) {
+    console.error('entity_public_status refresh failed:', error instanceof Error ? error.message : error);
+  } finally {
+    entityStatusRefreshing = false;
+  }
+}
+
 app.listen(PORT, () => {
   console.log(`🚀 KOI Query API running on http://localhost:${PORT}`);
   console.log(`📊 Health check: http://localhost:${PORT}/api/koi/health`);
   console.log(`🔍 Query endpoint: POST http://localhost:${PORT}/api/koi/query`);
   console.log(`🔧 Debug: GET http://localhost:${PORT}/api/koi/ping`);
   console.log(`🧬 Polysemy rerank: ENABLE=${process.env.ENABLE_POLYSEMY_RERANK}, DEBUG=${process.env.DEBUG_POLYSEMY_RERANK}`);
+  void refreshEntityPublicStatus();
+  setInterval(() => { void refreshEntityPublicStatus(); }, ENTITY_STATUS_REFRESH_MS);
 });
 
 export default app;
