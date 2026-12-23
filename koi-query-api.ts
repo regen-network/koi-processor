@@ -4331,7 +4331,14 @@ app.get('/api/koi/entity/documents', async (req, res) => {
     const privacyFilter = buildPrivacyFilter(isAuthenticated);
 
     // Resolve entity
-    const resolved = await resolveEntityInternal(label, uri, typeHint);
+    let resolved = await resolveEntityInternal(label, uri, typeHint);
+
+    // Hide private-only entities from anonymous callers: a private-only target
+    // resolves to "not found" so its existence, name and URI never leak via the
+    // documents path (parity with resolve/neighborhood; see entity-graph-privacy.ts).
+    if (resolved && !isAuthenticated && !(await isEntityVisibleToAnon(resolved.uri))) {
+      resolved = null;
+    }
 
     if (!resolved) {
       return res.json({
@@ -4893,7 +4900,13 @@ app.post('/api/koi/entity', async (req, res) => {
       const isAuthenticated = !!authenticatedEmail;
       const privacyFilter = buildPrivacyFilter(isAuthenticated);
 
-      const resolved = await resolveEntityInternal(labelValue, uriValue, typeHintValue);
+      let resolved = await resolveEntityInternal(labelValue, uriValue, typeHintValue);
+
+      // Hide private-only entities from anonymous callers (parity with the GET
+      // documents endpoint and resolve/neighborhood; see entity-graph-privacy.ts).
+      if (resolved && !isAuthenticated && !(await isEntityVisibleToAnon(resolved.uri))) {
+        resolved = null;
+      }
 
       if (!resolved) {
         toolTrace.push({
