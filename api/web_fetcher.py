@@ -17,9 +17,12 @@ from urllib.parse import urlparse
 from datetime import datetime, timezone
 
 import asyncio
+import contextlib
 
 import aiohttp
 from bs4 import BeautifulSoup
+
+from api.public_net import PublicOnlyProxy, is_public_address, public_only_connector
 
 # Trafilatura — high-quality content extraction (optional but preferred)
 try:
@@ -101,17 +104,24 @@ class URLValidator:
 
         # Block private/reserved IPs
         try:
-            ip = ipaddress.ip_address(hostname)
-            if ip.is_private or ip.is_reserved or ip.is_loopback or ip.is_link_local:
-                raise URLValidationError(f"Blocked private IP: {hostname}")
+            ipaddress.ip_address(hostname)
+            is_literal = True
         except ValueError:
-            # Not an IP literal — resolve and check
+            is_literal = False
+        if is_literal:
+            if not is_public_address(hostname):
+                raise URLValidationError(f"Blocked private IP: {hostname}")
+        else:
+            # Not an IP literal — resolve and check. This early check gives a clear
+            # error. The binding check happens when the fetch connects: every client
+            # in this module looks the name up again at that point through
+            # api.public_net and connects only to the addresses it checked, so a name
+            # that answers differently the second time is still refused.
             try:
                 resolved = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC)
                 for family, _, _, _, sockaddr in resolved:
                     addr = sockaddr[0]
-                    ip = ipaddress.ip_address(addr)
-                    if ip.is_private or ip.is_reserved or ip.is_loopback or ip.is_link_local:
+                    if not is_public_address(addr):
                         raise URLValidationError(
                             f"DNS rebinding: {hostname} resolves to private IP {addr}"
                         )
@@ -407,16 +417,17 @@ async def fetch_html_with_scrapling(url: str) -> Optional[str]:
         logger.warning("Scrapling not installed, cannot bypass anti-bot protection")
         return None
 
-    def _fetch_sync():
+    def _fetch_sync(proxy):
         kwargs = {
             "headless": True,
             "network_idle": True,
             "block_images": True,
             "solve_cloudflare": True,
             "timeout": SCRAPLING_TIMEOUT * 1000,  # ms
+            # WebRTC can send UDP to any address, outside the proxy.
+            "block_webrtc": True,
+            "proxy": proxy,
         }
-        if _PROXY_URL:
-            kwargs["proxy"] = _PROXY_URL
 
         try:
             page = StealthyFetcher.fetch(url, **kwargs)
@@ -428,11 +439,21 @@ async def fetch_html_with_scrapling(url: str) -> Optional[str]:
             logger.warning(f"Scrapling fetch failed for {url}: {e}")
             return None
 
+    # The browser reaches the network only through a proxy. With no operator proxy
+    # configured, that is PublicOnlyProxy, which looks each host up when it connects
+    # and connects only to checked public addresses (redirects and subresources
+    # included), and accepts only its own per-run credentials. An operator proxy
+    # (SCRAPING_PROXY_URL) makes those connections itself.
     try:
-        html = await asyncio.wait_for(
-            asyncio.get_event_loop().run_in_executor(None, _fetch_sync),
-            timeout=SCRAPLING_TIMEOUT,
-        )
+        async with contextlib.AsyncExitStack() as stack:
+            if _PROXY_URL:
+                proxy = _PROXY_URL
+            else:
+                proxy = (await stack.enter_async_context(PublicOnlyProxy())).browser_proxy
+            html = await asyncio.wait_for(
+                asyncio.get_running_loop().run_in_executor(None, _fetch_sync, proxy),
+                timeout=SCRAPLING_TIMEOUT,
+            )
         if html:
             logger.info(f"Scrapling (Camoufox) rendered {len(html)} chars for {url}")
         return html
@@ -541,18 +562,55 @@ async def fetch_html_with_playwright(url: str) -> Optional[str]:
         logger.warning("Playwright not installed, cannot render JS pages")
         return None
 
+    # Chromium reaches the network only through PublicOnlyProxy, which looks each host
+    # up when it connects and connects only to checked public addresses, so a name
+    # cannot pass the route gate below with one address and be fetched from another.
+    # Playwright also sends loopback traffic through it, because no bypass list is
+    # set. Its credentials are made for this run, so no other local process can use it.
+    async with contextlib.AsyncExitStack() as stack:
+        try:
+            proxy_settings = (await stack.enter_async_context(PublicOnlyProxy())).browser_proxy
+        except Exception as e:
+            logger.warning(f"Playwright: could not start the checked proxy: {e}")
+            return None
+        return await _render_with_playwright(url, proxy_settings)
+
+
+async def _render_with_playwright(url: str, proxy: Dict[str, str]) -> Optional[str]:
+    """Render ``url`` in headless Chromium whose traffic all goes through ``proxy``
+    (Playwright's proxy settings: server, username and password)."""
     pw = None
     browser = None
     try:
         pw = await async_playwright().start()
         browser = await pw.chromium.launch(
             headless=True,
-            args=["--no-sandbox", "--disable-setuid-sandbox"],
+            args=[
+                "--no-sandbox", "--disable-setuid-sandbox",
+                # WebRTC can send UDP to any address, outside the proxy.
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            ],
+            proxy=proxy,
         )
         context = await browser.new_context(
             viewport={"width": 1920, "height": 1080},
         )
         page = await context.new_page()
+
+        # SSRF gate: validate every URL the browser is about to request before the
+        # browser opens a socket. URLValidator blocks loopback, private, metadata and
+        # link-local hosts, and a blocked request is aborted, not fetched. This is an
+        # early refusal with a clear log line. The proxy checks the connection again.
+        async def _ssrf_route_gate(route, request):
+            try:
+                URLValidator().validate(request.url)
+            except URLValidationError as exc:
+                logger.warning(f"playwright_route_blocked: {request.url} ({exc})")
+                await route.abort()
+                return
+            await route.continue_()
+
+        await page.route("**", _ssrf_route_gate)
 
         await page.goto(url, wait_until="networkidle", timeout=PLAYWRIGHT_TIMEOUT)
         await asyncio.sleep(PLAYWRIGHT_WAIT)
@@ -657,28 +715,68 @@ async def fetch_html_with_playwright(url: str) -> Optional[str]:
 # Main Fetch + Preview
 # =============================================================================
 
+MAX_REDIRECT_HOPS = 5
+
+
+def _absolute_redirect_target(current_url: str, location: str) -> str:
+    """Resolve a Location header to an absolute URL."""
+    from urllib.parse import urljoin
+    return urljoin(current_url, location)
+
+
+def _validate_hop(next_url: str) -> Optional[str]:
+    """Validate a redirect hop. Returns the normalized URL, or None when it is refused."""
+    try:
+        return URLValidator().validate(next_url)
+    except URLValidationError as exc:
+        logger.warning(f"redirect_blocked: hop URL failed validation: {next_url} ({exc})")
+        return None
+
+
 async def _fetch_html_aiohttp(url: str) -> tuple[Optional[str], int]:
-    """Fetch raw HTML with aiohttp. Returns (HTML string or None, HTTP status code)."""
+    """Fetch raw HTML with aiohttp. Returns (HTML string or None, HTTP status code).
+
+    Redirects are not followed automatically. Each 3xx Location goes through
+    URLValidator before the next request, so a redirect to a private address is never
+    fetched. The connector looks each hostname up when it connects and connects only
+    to checked public addresses (api.public_net), so a name cannot pass validation
+    with one address and connect to another.
+    """
     try:
         timeout = aiohttp.ClientTimeout(total=FETCH_TIMEOUT)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(
-                url,
-                headers={"User-Agent": USER_AGENT},
-                max_redirects=5,
-                allow_redirects=True,
-            ) as response:
-                content_type = response.headers.get("Content-Type", "")
-                if not any(ct in content_type for ct in ("text/html", "application/xhtml")):
-                    return None, response.status
+        async with aiohttp.ClientSession(
+            timeout=timeout, connector=public_only_connector()
+        ) as session:
+            current = url
+            for _ in range(MAX_REDIRECT_HOPS + 1):
+                async with session.get(
+                    current,
+                    headers={"User-Agent": USER_AGENT},
+                    allow_redirects=False,
+                ) as response:
+                    if 300 <= response.status < 400:
+                        loc = response.headers.get("Location")
+                        if not loc:
+                            return None, response.status
+                        validated = _validate_hop(_absolute_redirect_target(current, loc))
+                        if validated is None:
+                            return None, response.status
+                        current = validated
+                        continue
 
-                html_bytes = await response.content.read(MAX_HTML_BYTES)
-                html = html_bytes.decode("utf-8", errors="replace")
+                    content_type = response.headers.get("Content-Type", "")
+                    if not any(ct in content_type for ct in ("text/html", "application/xhtml")):
+                        return None, response.status
 
-                if response.status != 200:
-                    return html, response.status  # Return HTML for CF detection
+                    html_bytes = await response.content.read(MAX_HTML_BYTES)
+                    html = html_bytes.decode("utf-8", errors="replace")
 
-                return html, response.status
+                    if response.status != 200:
+                        return html, response.status  # Return HTML for CF detection
+
+                    return html, response.status
+            logger.warning(f"aiohttp fetch: too many redirects for {url}")
+            return None, 0
 
     except Exception as e:
         logger.warning(f"aiohttp fetch failed for {url}: {e}")
